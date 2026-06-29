@@ -14,7 +14,13 @@ class _LoginScreenState extends State<LoginScreen> {
   bool _isLoading = false;
   bool _obscurePassword = true;
   String? _error;
-  String _loginType = 'user'; // 'user' or 'authority'
+
+  @override
+  void dispose() {
+    _emailController.dispose();
+    _passwordController.dispose();
+    super.dispose();
+  }
 
   Future<void> _login() async {
     if (_emailController.text.isEmpty || _passwordController.text.isEmpty) {
@@ -32,17 +38,17 @@ class _LoginScreenState extends State<LoginScreen> {
         email: _emailController.text.trim(),
         password: _passwordController.text,
       );
+
+      if (!mounted) return;
+
       if (result['access_token'] != null) {
-        if (mounted) {
-          if (_loginType == 'authority') {
-            Navigator.pushReplacementNamed(context, '/admin_dashboard');
-          } else {
-            Navigator.pushReplacementNamed(context, '/dashboard');
-          }
-        }
+        // ✅ No more separate admin login. Every user lands on the normal
+        // dashboard; admins reach the admin dashboard via the "Admin Panel"
+        // button in Settings instead.
+        Navigator.pushReplacementNamed(context, '/dashboard');
       } else {
         setState(() {
-          _error = result['detail'] ?? 'Login failed';
+          _error = result['detail'] ?? result['error'] ?? 'Login failed';
         });
       }
     } catch (e) {
@@ -50,9 +56,11 @@ class _LoginScreenState extends State<LoginScreen> {
         _error = 'Connection error. Is the server running?';
       });
     }
-    setState(() {
-      _isLoading = false;
-    });
+    if (mounted) {
+      setState(() {
+        _isLoading = false;
+      });
+    }
   }
 
   @override
@@ -68,7 +76,6 @@ class _LoginScreenState extends State<LoginScreen> {
                 padding: const EdgeInsets.symmetric(vertical: 40),
                 child: Column(
                   children: [
-                    // Paw icon in circle
                     Container(
                       width: 80,
                       height: 80,
@@ -76,7 +83,8 @@ class _LoginScreenState extends State<LoginScreen> {
                         color: Color(0xFF40916C),
                         shape: BoxShape.circle,
                       ),
-                      child: const Icon(Icons.pets, size: 45, color: Colors.white),
+                      child: const Icon(Icons.pets,
+                          size: 45, color: Colors.white),
                     ),
                     const SizedBox(height: 16),
                     const Text(
@@ -164,7 +172,7 @@ class _LoginScreenState extends State<LoginScreen> {
                       controller: _emailController,
                       keyboardType: TextInputType.emailAddress,
                       decoration: InputDecoration(
-                        hintText: 'ranger@wildsentinel.org',
+                        hintText: 'you@example.com',
                         hintStyle: TextStyle(color: Colors.grey.shade400),
                         filled: true,
                         fillColor: Colors.grey.shade50,
@@ -199,6 +207,7 @@ class _LoginScreenState extends State<LoginScreen> {
                     TextField(
                       controller: _passwordController,
                       obscureText: _obscurePassword,
+                      onSubmitted: (_) => _login(),
                       decoration: InputDecoration(
                         hintText: '••••••••',
                         hintStyle: TextStyle(color: Colors.grey.shade400),
@@ -227,7 +236,7 @@ class _LoginScreenState extends State<LoginScreen> {
                             color: Colors.grey,
                           ),
                           onPressed: () => setState(
-                              () => _obscurePassword = !_obscurePassword),
+                                  () => _obscurePassword = !_obscurePassword),
                         ),
                       ),
                     ),
@@ -246,71 +255,33 @@ class _LoginScreenState extends State<LoginScreen> {
                     ),
                     const SizedBox(height: 8),
 
-                    // Login button
-                    ElevatedButton(
-                      onPressed: _isLoading ? null : _login,
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: const Color(0xFF2D6A4F),
-                        padding: const EdgeInsets.symmetric(vertical: 16),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
+                    // ✅ Single login button — backend decides role-based routing
+                    SizedBox(
+                      height: 52,
+                      child: ElevatedButton(
+                        onPressed: _isLoading ? null : _login,
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFF2D6A4F),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          elevation: 0,
                         ),
-                        elevation: 0,
-                      ),
-                      child: _isLoading
-                          ? const SizedBox(
-                              height: 20,
-                              width: 20,
-                              child: CircularProgressIndicator(
-                                  color: Colors.white, strokeWidth: 2),
-                            )
-                          : const Text("Login",
-                              style: TextStyle(
-                                  fontSize: 16,
-                                  fontWeight: FontWeight.w600,
-                                  color: Colors.white)),
-                    ),
-                    const SizedBox(height: 16),
-
-                    // User Login button
-                    OutlinedButton.icon(
-                      onPressed: () {
-                        setState(() => _loginType = 'user');
-                        _login();
-                      },
-                      icon: const Icon(Icons.person_outline,
-                          color: Color(0xFF2D6A4F)),
-                      label: const Text("User Login",
-                          style: TextStyle(color: Color(0xFF2D6A4F))),
-                      style: OutlinedButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(vertical: 14),
-                        side: const BorderSide(color: Color(0xFF2D6A4F)),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
-                        ),
+                        child: _isLoading
+                            ? const SizedBox(
+                          height: 20,
+                          width: 20,
+                          child: CircularProgressIndicator(
+                              color: Colors.white, strokeWidth: 2),
+                        )
+                            : const Text("Login",
+                            style: TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w600,
+                                color: Colors.white)),
                       ),
                     ),
-                    const SizedBox(height: 12),
-
-                    // Authority Login button
-                    OutlinedButton.icon(
-                      onPressed: () {
-                        setState(() => _loginType = 'authority');
-                        _login();
-                      },
-                      icon: Icon(Icons.admin_panel_settings_outlined,
-                          color: Colors.grey.shade600),
-                      label: Text("Authority Login",
-                          style: TextStyle(color: Colors.grey.shade600)),
-                      style: OutlinedButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(vertical: 14),
-                        side: BorderSide(color: Colors.grey.shade300),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 20),
+                    const SizedBox(height: 24),
 
                     // Register link
                     Row(

@@ -32,6 +32,21 @@ class ApiService {
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove('token');
     await prefs.remove('user');
+    await prefs.remove('view_mode');
+  }
+
+  // ── View mode (admin dashboard vs normal user dashboard) ────────────────────
+  // This is a LOCAL display preference only — it never touches the token or
+  // changes what the backend allows. A user with role == 'admin' can flip
+  // between "user" and "admin" views from Settings without logging out.
+  static Future<String> getViewMode() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString('view_mode') ?? 'user';
+  }
+
+  static Future<void> setViewMode(String mode) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('view_mode', mode);
   }
 
   static Future<Map<String, String>> getHeaders() async {
@@ -59,7 +74,6 @@ class ApiService {
           'email': email,
           'phone': phone,
           'password': password,
-          'role': 'user',
         }),
       ).timeout(const Duration(seconds: 15));
       return jsonDecode(response.body);
@@ -93,7 +107,6 @@ class ApiService {
 
   // ── Reports ─────────────────────────────────────────────────────────────────
 
-  /// Current user's own reports (all statuses)
   static Future<List<dynamic>> getMyReports() async {
     try {
       final headers = await getHeaders();
@@ -108,7 +121,6 @@ class ApiService {
     }
   }
 
-  /// All reports — admin only
   static Future<List<dynamic>> getAllReports() async {
     try {
       final headers = await getHeaders();
@@ -123,7 +135,6 @@ class ApiService {
     }
   }
 
-  /// Public broadcasted sightings — visible only when approved + broadcast ON
   static Future<List<dynamic>> getBroadcastedSightings() async {
     try {
       final headers = await getHeaders();
@@ -138,13 +149,6 @@ class ApiService {
     }
   }
 
-  /// Submit a new wildlife report
-  /// ✅ UPDATED: image is now XFile? (from image_picker) instead of
-  /// dart:io File. XFile works identically on web, Android, iOS, and
-  /// desktop. We read raw bytes and send via MultipartFile.fromBytes
-  /// instead of MultipartFile.fromPath, since fromPath relies on real
-  /// filesystem paths which don't exist on Flutter Web (XFile.path is
-  /// a blob: URL there, not a readable file path).
   static Future<Map<String, dynamic>> submitReport({
     required String species,
     required String condition,
@@ -189,29 +193,8 @@ class ApiService {
     }
   }
 
-  // ── Detection (ML) ──────────────────────────────────────────────────────────
-
-  /// ML detection details for a specific report — GET /api/reports/{report_id}/detection
-  /// Returns species_detected, confidence (0–1), is_verified, detected_at.
-  /// Returns null if no detection record exists or the request fails.
-  static Future<Map<String, dynamic>?> getReportDetection(int reportId) async {
-    try {
-      final headers = await getHeaders();
-      final response = await http.get(
-        Uri.parse('$baseUrl/reports/$reportId/detection'),
-        headers: headers,
-      ).timeout(const Duration(seconds: 10));
-      if (response.statusCode == 200) return jsonDecode(response.body);
-      return null;
-    } catch (e) {
-      debugPrint('❌ getReportDetection error: $e');
-      return null;
-    }
-  }
-
   // ── Alerts ──────────────────────────────────────────────────────────────────
 
-  /// All alerts — used by alerts screen
   static Future<List<dynamic>> getAlerts() async {
     try {
       final headers = await getHeaders();
@@ -226,52 +209,51 @@ class ApiService {
     }
   }
 
-  /// ✅ FIXED — calls POST /api/alerts/approve/{report_id}
-  /// Same endpoint Swagger uses. Creates alert + triggers visibility.
+  // ✅ NEW: Recent Sightings feed. Hits /alerts/recent, which returns
+  // RecentSightingResponse rows — these actually carry species_reported,
+  // ml_species_detected/confidence, condition, status, and timestamp.
+  // (AlertResponse from getAlerts() above carries NONE of those, which is
+  // why species/timestamp were always blank on the dashboard before.)
+  static Future<List<dynamic>> getRecentSightings() async {
+    try {
+      final headers = await getHeaders();
+      final response = await http.get(
+        Uri.parse('$baseUrl/alerts/recent'),
+        headers: headers,
+      ).timeout(const Duration(seconds: 10));
+      if (response.statusCode == 200) return jsonDecode(response.body);
+      return [];
+    } catch (e) {
+      return [];
+    }
+  }
+
   static Future<bool> approveReport(int reportId) async {
     try {
       final headers = await getHeaders();
-      debugPrint('📡 approveReport → POST $baseUrl/alerts/approve/$reportId');
-
       final response = await http.post(
         Uri.parse('$baseUrl/alerts/approve/$reportId'),
         headers: headers,
       ).timeout(const Duration(seconds: 10));
-
-      debugPrint('📡 approveReport status: ${response.statusCode}');
-      debugPrint('📡 approveReport body: ${response.body}');
-
-      // Backend returns 200 or 201 on success
       return response.statusCode == 200 || response.statusCode == 201;
     } catch (e) {
-      debugPrint('❌ approveReport error: $e');
       return false;
     }
   }
 
-  /// ✅ FIXED — calls POST /api/alerts/reject/{report_id}
-  /// Same endpoint Swagger uses. Sets is_visible = false.
   static Future<bool> rejectReport(int reportId) async {
     try {
       final headers = await getHeaders();
-      debugPrint('📡 rejectReport → POST $baseUrl/alerts/reject/$reportId');
-
       final response = await http.post(
         Uri.parse('$baseUrl/alerts/reject/$reportId'),
         headers: headers,
       ).timeout(const Duration(seconds: 10));
-
-      debugPrint('📡 rejectReport status: ${response.statusCode}');
-      debugPrint('📡 rejectReport body: ${response.body}');
-
       return response.statusCode == 200 || response.statusCode == 201;
     } catch (e) {
-      debugPrint('❌ rejectReport error: $e');
       return false;
     }
   }
 
-  /// Resolve an active alert — admin only
   static Future<bool> resolveAlert(int alertId) async {
     try {
       final headers = await getHeaders();
@@ -281,14 +263,12 @@ class ApiService {
       ).timeout(const Duration(seconds: 10));
       return response.statusCode == 200 || response.statusCode == 201;
     } catch (e) {
-      debugPrint('❌ resolveAlert error: $e');
       return false;
     }
   }
 
   // ── Admin ───────────────────────────────────────────────────────────────────
 
-  /// Admin stats: pending_reviews, verified_today, broadcast_enabled
   static Future<Map<String, dynamic>> getAdminStats() async {
     try {
       final headers = await getHeaders();
@@ -297,39 +277,13 @@ class ApiService {
         headers: headers,
       ).timeout(const Duration(seconds: 10));
       if (response.statusCode == 200) return jsonDecode(response.body);
-      return {
-        'pending_reviews': 0,
-        'verified_today': 0,
-        'broadcast_enabled': false,
-      };
+      // Return null or throw to indicate lack of permission
+      return {};
     } catch (e) {
-      return {
-        'pending_reviews': 0,
-        'verified_today': 0,
-        'broadcast_enabled': false,
-      };
+      return {};
     }
   }
 
-  /// Toggle public broadcast on/off — admin only
-  static Future<bool> broadcastAlert(bool enabled) async {
-    try {
-      final headers = await getHeaders();
-      final response = await http.post(
-        Uri.parse('$baseUrl/admin/broadcast'),
-        headers: headers,
-        body: jsonEncode({'enabled': enabled}),
-      ).timeout(const Duration(seconds: 10));
-      debugPrint('📡 broadcastAlert → ${response.statusCode}: ${response.body}');
-      return response.statusCode == 200;
-    } catch (e) {
-      debugPrint('❌ broadcastAlert error: $e');
-      return false;
-    }
-  }
-
-  /// Update report status directly — used only for edge cases
-  /// For approve/reject always use approveReport() / rejectReport()
   static Future<Map<String, dynamic>> updateReportStatus(
       int reportId, String status) async {
     try {
@@ -339,22 +293,56 @@ class ApiService {
         headers: headers,
         body: jsonEncode({'status': status}),
       ).timeout(const Duration(seconds: 10));
-      debugPrint('📡 updateReportStatus → ${response.statusCode}: ${response.body}');
       return jsonDecode(response.body);
     } catch (e) {
-      debugPrint('❌ updateReportStatus error: $e');
       return {'error': 'Connection failed: $e'};
+    }
+  }
+
+  // ── Stats (community-wide) ──────────────────────────────────────────────────
+
+  static Future<Map<String, dynamic>> getPublicStats() async {
+    try {
+      final headers = await getHeaders();
+      final response = await http.get(
+        Uri.parse('$baseUrl/stats/public'),
+        headers: headers,
+      ).timeout(const Duration(seconds: 10));
+      if (response.statusCode == 200) return jsonDecode(response.body);
+      return {'total_reports': 0, 'verified_total': 0, 'reports_this_week': 0};
+    } catch (e) {
+      return {'total_reports': 0, 'verified_total': 0, 'reports_this_week': 0};
+    }
+  }
+
+  // ✅ NEW: KPI summary for the dashboard's overview section. App-wide,
+  // no auth dependency on the backend side — visible to every user.
+  static Future<Map<String, dynamic>> getSummaryStats() async {
+    final fallback = {
+      'total_reports': 0,
+      'condition_breakdown': {'normal': 0, 'injured': 0, 'rage': 0, 'poached': 0},
+      'suspicious_total': 0,
+      'verified_total': 0,
+      'pending_total': 0,
+      'rejected_total': 0,
+      'incidents_resolved': 0,
+      'active_alerts': 0,
+    };
+    try {
+      final headers = await getHeaders();
+      final response = await http.get(
+        Uri.parse('$baseUrl/stats/summary'),
+        headers: headers,
+      ).timeout(const Duration(seconds: 10));
+      if (response.statusCode == 200) return jsonDecode(response.body);
+      return fallback;
+    } catch (e) {
+      return fallback;
     }
   }
 
   // ── Heatmap ─────────────────────────────────────────────────────────────────
 
-  /// Clustered heatmap hotspots — GET /api/heatmap
-  /// [range] one of: '24h', '7d', '30d', 'all' (default '7d')
-  /// [condition] optional filter: normal, injured, rage, poached
-  /// Backend applies its own visibility rule based on the logged-in
-  /// user's role (admins see all reports, regular users only see
-  /// broadcast-approved ones) — no client-side filtering needed.
   static Future<List<dynamic>> getHeatmapPoints({
     String range = '7d',
     String? condition,
@@ -374,33 +362,8 @@ class ApiService {
         final decoded = jsonDecode(response.body);
         return decoded['points'] ?? [];
       }
-      debugPrint('❌ getHeatmapPoints status: ${response.statusCode}: ${response.body}');
       return [];
     } catch (e) {
-      debugPrint('❌ getHeatmapPoints error: $e');
-      return [];
-    }
-  }
-
-  /// Daily report-count trend — GET /api/heatmap/trend
-  /// [range] one of: '24h', '7d', '30d', 'all' (default '30d')
-  static Future<List<dynamic>> getHeatmapTrend({String range = '30d'}) async {
-    try {
-      final headers = await getHeaders();
-      final uri = Uri.parse('$baseUrl/heatmap/trend')
-          .replace(queryParameters: {'range': range});
-
-      final response = await http.get(uri, headers: headers)
-          .timeout(const Duration(seconds: 10));
-
-      if (response.statusCode == 200) {
-        final decoded = jsonDecode(response.body);
-        return decoded['buckets'] ?? [];
-      }
-      debugPrint('❌ getHeatmapTrend status: ${response.statusCode}: ${response.body}');
-      return [];
-    } catch (e) {
-      debugPrint('❌ getHeatmapTrend error: $e');
       return [];
     }
   }
@@ -421,6 +384,20 @@ class ApiService {
       return jsonDecode(responseData);
     } catch (e) {
       return {'error': 'Connection failed: $e'};
+    }
+  }
+
+  static Future<Map<String, dynamic>?> getReportDetection(int reportId) async {
+    try {
+      final headers = await getHeaders();
+      final response = await http.get(
+        Uri.parse('$baseUrl/reports/$reportId/detection'),
+        headers: headers,
+      ).timeout(const Duration(seconds: 10));
+      if (response.statusCode == 200) return jsonDecode(response.body);
+      return null;
+    } catch (e) {
+      return null;
     }
   }
 }

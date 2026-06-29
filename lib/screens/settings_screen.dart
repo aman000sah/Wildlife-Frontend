@@ -1,9 +1,61 @@
 import 'package:flutter/material.dart';
+import 'dart:convert';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../services/api_service.dart';
 import '../utils/constants.dart';
 
-class SettingsScreen extends StatelessWidget {
+class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
+
+  @override
+  State<SettingsScreen> createState() => _SettingsScreenState();
+}
+
+class _SettingsScreenState extends State<SettingsScreen> {
+  bool _isAdminUser = false;   // true if this account HAS the admin role
+  bool _isAdminMode = false;   // true if currently viewing the admin dashboard
+  bool _loadingRole = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadRoleAndMode();
+  }
+
+  Future<void> _loadRoleAndMode() async {
+    final prefs = await SharedPreferences.getInstance();
+    final userStr = prefs.getString('user');
+    String role = 'user';
+    if (userStr != null) {
+      try {
+        role = jsonDecode(userStr)['role'] ?? 'user';
+      } catch (_) {}
+    }
+    final viewMode = await ApiService.getViewMode();
+
+    if (mounted) {
+      setState(() {
+        _isAdminUser = role == 'admin';
+        _isAdminMode = viewMode == 'admin';
+        _loadingRole = false;
+      });
+    }
+  }
+
+  // ✅ Flips the local view-mode flag only — no logout, no new token,
+  // no separate admin login. The same account just switches which
+  // dashboard it's currently looking at.
+  Future<void> _toggleAdminMode() async {
+    final newMode = _isAdminMode ? 'user' : 'admin';
+    await ApiService.setViewMode(newMode);
+    if (!mounted) return;
+
+    if (newMode == 'admin') {
+      Navigator.pushNamedAndRemoveUntil(context, '/admin_dashboard', (route) => false);
+    } else {
+      Navigator.pushNamedAndRemoveUntil(context, '/dashboard', (route) => false);
+    }
+  }
 
   Future<void> _handleLogout(BuildContext context) async {
     // Show confirmation dialog
@@ -56,6 +108,15 @@ class SettingsScreen extends StatelessWidget {
             title: 'Notifications',
             onTap: () {},
           ),
+          // ✅ Admin Panel / Switch to User — only visible for accounts
+          // that actually have the admin role (granted via pgAdmin).
+          if (!_loadingRole && _isAdminUser)
+            _buildSettingTile(
+              icon: _isAdminMode ? Icons.switch_account_outlined : Icons.admin_panel_settings_outlined,
+              title: _isAdminMode ? 'Switch to User' : 'Admin Panel',
+              titleColor: const Color(0xFF2D6A4F),
+              onTap: _toggleAdminMode,
+            ),
           const Divider(),
           _buildSectionHeader('General'),
           _buildSettingTile(
@@ -128,11 +189,12 @@ class SettingsScreen extends StatelessWidget {
     required IconData icon,
     required String title,
     Widget? trailing,
+    Color? titleColor,
     required VoidCallback onTap,
   }) {
     return ListTile(
-      leading: Icon(icon, color: AppColors.primary),
-      title: Text(title),
+      leading: Icon(icon, color: titleColor ?? AppColors.primary),
+      title: Text(title, style: titleColor != null ? TextStyle(color: titleColor, fontWeight: FontWeight.w600) : null),
       trailing: trailing ?? const Icon(Icons.chevron_right, color: Colors.grey),
       onTap: onTap,
     );

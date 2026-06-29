@@ -18,11 +18,11 @@ class _ReportScreenState extends State<ReportScreen> {
   final _observationsController = TextEditingController();
 
   // ── Species dropdown ────────────────────────────────────────────────────────
-  // NOTE: disabled whenever a photo is attached — see _pickedImage check
-  // in the dropdown widget below. When a photo is present, the backend's
-  // ML detection is the sole source of truth for species_reported, so the
-  // dropdown's value is irrelevant and locked to avoid confusing the user
-  // into thinking their manual pick will be used.
+  // Disabled whenever a photo is attached — when a photo is present, the
+  // backend's ML detection is the sole source of truth for
+  // species_reported, so the dropdown's value is irrelevant and locked
+  // to avoid confusing the user into thinking their manual pick will be
+  // used.
   String? _selectedSpecies;
   final List<String> _speciesList = [
     'Tiger',
@@ -164,8 +164,6 @@ class _ReportScreenState extends State<ReportScreen> {
           _detectedConfidence = null;
           _message = null;
         });
-        // Auto-identify species from the photo (preview only — backend
-        // re-runs detection itself and is the actual source of truth).
         await _detectSpeciesFromImage(file);
       }
     } catch (e) {
@@ -177,10 +175,6 @@ class _ReportScreenState extends State<ReportScreen> {
 
   // ── ML species detection ─────────────────────────────────────────────────────
   Future<void> _detectSpeciesFromImage(XFile file) async {
-    // ApiService.detectSpecies() takes a dart:io File, which needs a real
-    // filesystem path. On Flutter Web, XFile.path is a blob: URL, so
-    // detection preview isn't run there — submission still works fine
-    // since the backend runs its own detection regardless.
     if (kIsWeb) return;
 
     setState(() => _isDetecting = true);
@@ -218,7 +212,7 @@ class _ReportScreenState extends State<ReportScreen> {
   }
 
   Future<void> _submitReport() async {
-    // ✅ Dropdown is only meaningful when no photo is attached — the
+    // Dropdown is only meaningful when no photo is attached — the
     // backend overrides species_reported with its own ML detection
     // whenever an image is present, so we just need *some* value here
     // to satisfy the required form field in that case.
@@ -339,8 +333,6 @@ class _ReportScreenState extends State<ReportScreen> {
                               style: const TextStyle(color: Color(0xFF9E9E9E), fontSize: 13),
                             ),
                             isExpanded: true,
-                            // null onChanged also visually/functionally disables
-                            // the dropdown — IgnorePointer above is the backstop.
                             items: _speciesList.map((s) => DropdownMenuItem(value: s, child: Text(s, style: const TextStyle(fontSize: 13)))).toList(),
                             onChanged: dropdownLocked ? null : (val) => setState(() => _selectedSpecies = val),
                           ),
@@ -445,7 +437,7 @@ class _ReportScreenState extends State<ReportScreen> {
               physics: const NeverScrollableScrollPhysics(),
               crossAxisSpacing: 10,
               mainAxisSpacing: 10,
-              childAspectRatio: 2.6, // Smaller buttons
+              childAspectRatio: 2.6,
               children: _conditions.map((c) {
                 final selected = _condition == c['value'];
                 final color = c['color'] as Color;
@@ -484,7 +476,6 @@ class _ReportScreenState extends State<ReportScreen> {
             ),
             const SizedBox(height: 8),
 
-            // Map-style location tile (Reduced height)
             Container(
               width: double.infinity,
               height: 90,

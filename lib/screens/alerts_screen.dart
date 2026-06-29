@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
-import 'package:shared_preferences/shared_preferences.dart';
-import 'dart:convert';
+import 'package:geolocator/geolocator.dart';
 import '../services/api_service.dart';
 import 'heatmap_screen.dart';
 
@@ -14,9 +13,9 @@ class AlertsScreen extends StatefulWidget {
 class _AlertsScreenState extends State<AlertsScreen> {
   List<dynamic> _alerts = [];
   bool _isLoading = true;
-  String _userRole = 'user';
-  // _isBroadcastEnabled removed — filtering relies on alert['status']
-  // and the backend already filters what non-admins can see.
+  bool _isAdminView = false;
+  Map<int, String> _detectedSpeciesNames = {};
+  Position? _currentPosition;
 
   @override
   void initState() {
@@ -25,18 +24,38 @@ class _AlertsScreenState extends State<AlertsScreen> {
   }
 
   Future<void> _initializeData() async {
-    await _loadUserRole();
+    await _loadViewMode();
+    await _getCurrentLocation();
     await _loadData();
   }
 
-  Future<void> _loadUserRole() async {
-    final prefs = await SharedPreferences.getInstance();
-    final userStr = prefs.getString('user');
-    if (userStr != null) {
-      final user = jsonDecode(userStr);
-      if (mounted) {
-        setState(() => _userRole = user['role'] ?? 'user');
+  Future<void> _getCurrentLocation() async {
+    try {
+      LocationPermission permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied) {
+        permission = await Geolocator.requestPermission();
       }
+      if (permission == LocationPermission.whileInUse || permission == LocationPermission.always) {
+        // Reduced timeout and lower accuracy for faster initial load
+        final pos = await Geolocator.getCurrentPosition(
+          desiredAccuracy: LocationAccuracy.medium,
+        ).timeout(const Duration(seconds: 5));
+        if (mounted) setState(() => _currentPosition = pos);
+      }
+    } catch (e) {
+      debugPrint('Distance calculation will be skipped: $e');
+    }
+  }
+
+  // ✅ Admin vs user view is now driven by the SAME view-mode flag used by
+  // Settings' Admin Panel / Switch to User toggle — not by raw account
+  // role. An admin who has switched to "user" mode sees the normal
+  // Verified Active Alerts screen here too, with no Resolve/Approve/
+  // Reject controls, until they switch back.
+  Future<void> _loadViewMode() async {
+    final viewMode = await ApiService.getViewMode();
+    if (mounted) {
+      setState(() => _isAdminView = viewMode == 'admin');
     }
   }
 
@@ -46,26 +65,83 @@ class _AlertsScreenState extends State<AlertsScreen> {
     try {
       final alerts = await ApiService.getAlerts();
 
+      final speciesNameMap = <int, String>{};
+      final List<int> reportIdsToFetch = [];
+
+      for (var a in alerts) {
+        final id = int.tryParse(a['report_id']?.toString() ?? '');
+        final msg = (a['message'] ?? '').toString().toLowerCase();
+        // Fetch if message mentions unknown/detection, or if name resolution is missing
+        if (id != null && (msg.contains('unknown') || msg.contains('detection'))) {
+          reportIdsToFetch.add(id);
+        }
+      }
+
+      if (reportIdsToFetch.isNotEmpty) {
+        await Future.wait(reportIdsToFetch.map((id) async {
+          final detection = await ApiService.getReportDetection(id);
+          if (detection != null) {
+            final species = detection['species_detected'] ?? detection['species'];
+            if (species != null) speciesNameMap[id] = species as String;
+          }
+        }));
+      }
+
       if (mounted) {
         setState(() {
           _alerts = alerts;
+          _detectedSpeciesNames = speciesNameMap;
           _isLoading = false;
         });
       }
     } catch (e) {
-      if (mounted) {
-        setState(() => _isLoading = false);
-      }
+      if (mounted) setState(() => _isLoading = false);
     }
+  }
+
+  String _getAlertMessage(dynamic alert) {
+    String message = alert['message'] ?? 'Wildlife alert';
+    final reportId = int.tryParse(alert['report_id']?.toString() ?? '');
+
+    // 1. Resolve Species Name
+    if (reportId != null && _detectedSpeciesNames.containsKey(reportId)) {
+      final species = _detectedSpeciesNames[reportId]!;
+      message = message.replaceAll(RegExp(r'Unknown', caseSensitive: false), species)
+          .replaceAll(RegExp(r'Automated Detection', caseSensitive: false), species);
+    }
+
+    // 2. Resolve Accurate Distance
+    if (_currentPosition != null && alert['latitude'] != null && alert['longitude'] != null) {
+      try {
+        final double targetLat = (alert['latitude'] as num).toDouble();
+        final double targetLng = (alert['longitude'] as num).toDouble();
+
+        final double distanceInMeters = Geolocator.distanceBetween(
+            _currentPosition!.latitude, _currentPosition!.longitude, targetLat, targetLng
+        );
+        final String distStr = (distanceInMeters / 1000).toStringAsFixed(1);
+
+        // Match both "(5.5 km away)" and "5.5 km away" without brackets
+        final distanceRegex = RegExp(r'\(?[\d.]+\s*km away\)?');
+        if (message.contains(distanceRegex)) {
+          message = message.replaceAll(distanceRegex, '($distStr km away)');
+        } else {
+          message = '$message ($distStr km away)';
+        }
+      } catch (_) {}
+    }
+
+    // 3. Clean up backend artifacts like "ConditionEnum.normal"
+    message = message.replaceAll('ConditionEnum.', '');
+
+    return message;
   }
 
   Future<void> _approveReport(int reportId) async {
     final success = await ApiService.approveReport(reportId);
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(success
-            ? '✅ Report approved — alert published'
-            : '❌ Failed to approve'),
+        content: Text(success ? '✅ Report approved' : '❌ Failed to approve'),
         backgroundColor: success ? Colors.green : Colors.red,
       ));
       if (success) _loadData();
@@ -76,8 +152,7 @@ class _AlertsScreenState extends State<AlertsScreen> {
     final success = await ApiService.rejectReport(reportId);
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(
-            success ? '✅ Report rejected' : '❌ Failed to reject'),
+        content: Text(success ? '✅ Report rejected' : '❌ Failed to reject'),
         backgroundColor: success ? Colors.grey : Colors.red,
       ));
       if (success) _loadData();
@@ -88,8 +163,7 @@ class _AlertsScreenState extends State<AlertsScreen> {
     final success = await ApiService.resolveAlert(alertId);
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(
-            success ? '✅ Alert resolved' : '❌ Failed to resolve'),
+        content: Text(success ? '✅ Alert resolved' : '❌ Failed to resolve'),
         backgroundColor: success ? Colors.green : Colors.red,
       ));
       if (success) _loadData();
@@ -97,7 +171,7 @@ class _AlertsScreenState extends State<AlertsScreen> {
   }
 
   Color _severityColor(String severity) {
-    switch (severity) {
+    switch (severity.toLowerCase()) {
       case 'critical': return Colors.red;
       case 'high':     return Colors.orange;
       case 'medium':   return Colors.yellow.shade700;
@@ -107,35 +181,30 @@ class _AlertsScreenState extends State<AlertsScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final bool isAdmin = _userRole == 'admin' || _userRole == 'authority';
-
-    // Admins see all alerts.
-    // Regular users only see alerts with status == 'active'.
-    // The backend is the true authority — this is a client-side safety net.
-    final List<dynamic> displayAlerts = isAdmin
+    // ✅ No more broadcast gate. Every verified report becomes an active
+    // Alert (see admin's approve_report), and every active Alert is shown
+    // to normal users here — full stop. Rejected reports never become
+    // alerts at all, so there's nothing to filter out on that side either.
+    final List<dynamic> displayAlerts = _isAdminView
         ? _alerts
         : _alerts.where((a) => a['status'] == 'active').toList();
 
     return Scaffold(
+      backgroundColor: const Color(0xFFF8F9FB),
       appBar: AppBar(
         backgroundColor: const Color(0xFF2D6A4F),
-        title: Text(
-          isAdmin ? 'Alert Management' : 'Verified Active Alerts',
-          style: const TextStyle(color: Colors.white),
-        ),
+        elevation: 0,
+        title: Text(_isAdminView ? 'Alert Management' : 'Verified Active Alerts',
+            style: const TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold)),
         iconTheme: const IconThemeData(color: Colors.white),
         actions: [
-          IconButton(
-            icon: const Icon(Icons.refresh, color: Colors.white),
-            onPressed: _loadData,
-          ),
+          IconButton(icon: const Icon(Icons.refresh_rounded), onPressed: _loadData),
         ],
       ),
       body: _isLoading
-          ? const Center(
-          child: CircularProgressIndicator(color: Color(0xFF2D6A4F)))
+          ? const Center(child: CircularProgressIndicator(color: Color(0xFF2D6A4F)))
           : displayAlerts.isEmpty
-          ? _buildEmptyState(isAdmin)
+          ? _buildEmptyState(_isAdminView)
           : RefreshIndicator(
         onRefresh: _loadData,
         child: ListView.builder(
@@ -143,44 +212,30 @@ class _AlertsScreenState extends State<AlertsScreen> {
           itemCount: displayAlerts.length,
           itemBuilder: (context, index) {
             final alert = displayAlerts[index];
-            return isAdmin
-                ? _buildAdminAlertCard(alert)
-                : _buildUserAlertCard(alert);
+            return _isAdminView ? _buildAdminAlertCard(alert) : _buildUserAlertCard(alert);
           },
         ),
       ),
     );
   }
 
-  Widget _buildEmptyState(bool isAdmin) {
-    final String msg = isAdmin
-        ? 'No active alerts'
-        : 'No verified alerts available';
-    final IconData icon = isAdmin
-        ? Icons.check_circle_outline
-        : Icons.notifications_off_outlined;
+  Widget _buildEmptyState(bool isAdminView) {
+    final String msg = isAdminView ? 'No active alerts' : 'No verified alerts available';
+    final IconData icon = isAdminView ? Icons.check_circle_outline : Icons.notifications_off_outlined;
 
     return Center(
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          Icon(icon, size: 64, color: Colors.grey),
+          Icon(icon, size: 64, color: Colors.grey.shade400),
           const SizedBox(height: 16),
-          Text(msg,
-              style: const TextStyle(fontSize: 18, color: Colors.grey)),
-          const Text('All clear in your sector!',
-              style: TextStyle(color: Colors.grey)),
-          if (isAdmin) ...[
-            const SizedBox(height: 16),
-            const Text('Approve reports to generate alerts',
-                style: TextStyle(color: Colors.grey, fontSize: 12)),
-          ],
+          Text(msg, style: TextStyle(fontSize: 18, color: Colors.grey.shade600, fontWeight: FontWeight.bold)),
+          Text('All clear in your sector!', style: TextStyle(color: Colors.grey.shade500)),
         ],
       ),
     );
   }
 
-  // ── Card for regular users ──────────────────────────────────────────────────
   Widget _buildUserAlertCard(dynamic alert) {
     final severity = alert['severity'] ?? 'low';
     final color = _severityColor(severity);
@@ -188,10 +243,9 @@ class _AlertsScreenState extends State<AlertsScreen> {
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
       decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(12),
-        border: Border(left: BorderSide(color: color, width: 4)),
-        boxShadow: const [BoxShadow(color: Colors.black12, blurRadius: 4)],
+        color: Colors.white, borderRadius: BorderRadius.circular(16),
+        border: Border(left: BorderSide(color: color, width: 5)),
+        boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.05), blurRadius: 10, offset: const Offset(0, 4))],
       ),
       child: Padding(
         padding: const EdgeInsets.all(16),
@@ -201,60 +255,34 @@ class _AlertsScreenState extends State<AlertsScreen> {
             Row(
               children: [
                 Container(
-                  padding: const EdgeInsets.symmetric(
-                      horizontal: 8, vertical: 4),
-                  decoration: BoxDecoration(
-                    color: color.withValues(alpha: 0.1),
-                    borderRadius: BorderRadius.circular(6),
-                  ),
-                  child: Text('${severity.toUpperCase()} RISK ALERT',
-                      style: TextStyle(
-                          color: color,
-                          fontWeight: FontWeight.bold,
-                          fontSize: 11)),
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                  decoration: BoxDecoration(color: color.withValues(alpha: 0.1), borderRadius: BorderRadius.circular(8)),
+                  child: Text('${severity.toUpperCase()} RISK', style: TextStyle(color: color, fontWeight: FontWeight.bold, fontSize: 10, letterSpacing: 0.5)),
                 ),
                 const Spacer(),
-                Icon(Icons.verified, color: color, size: 20),
+                const Icon(Icons.verified, color: Colors.green, size: 18),
               ],
             ),
-            const SizedBox(height: 8),
-            Text(alert['message'] ?? 'Wildlife alert',
-                style: const TextStyle(fontSize: 14)),
             const SizedBox(height: 12),
+            Text(_getAlertMessage(alert), style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: Color(0xFF1B1B1B))),
+            const SizedBox(height: 14),
             Row(
               children: [
                 Expanded(
                   child: OutlinedButton.icon(
-                    icon: const Icon(Icons.map_outlined,
-                        color: Color(0xFF2D6A4F)),
-                    label: const Text('VIEW MAP',
-                        style: TextStyle(color: Color(0xFF2D6A4F))),
-                    onPressed: () {
-                      Navigator.push(
-                          context,
-                          MaterialPageRoute(
-                              builder: (_) => const HeatmapScreen()));
-                    },
-                    style: OutlinedButton.styleFrom(
-                        side: const BorderSide(color: Color(0xFF2D6A4F))),
+                    icon: const Icon(Icons.map_outlined, color: Color(0xFF2D6A4F), size: 18),
+                    label: const Text('VIEW MAP', style: TextStyle(color: Color(0xFF2D6A4F), fontSize: 12, fontWeight: FontWeight.bold)),
+                    onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const HeatmapScreen())),
+                    style: OutlinedButton.styleFrom(side: const BorderSide(color: Color(0xFF2D6A4F)), shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10))),
                   ),
                 ),
-                const SizedBox(width: 8),
+                const SizedBox(width: 10),
                 Expanded(
                   child: ElevatedButton.icon(
-                    icon: const Icon(Icons.shield_outlined,
-                        color: Colors.white),
-                    label: const Text('SAFETY GUIDE',
-                        style: TextStyle(color: Colors.white)),
-                    onPressed: () {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(
-                              content: Text(
-                                  'Stay away from the animal. '
-                                      'Call forest dept: 1800-XXX-XXXX')));
-                    },
-                    style:
-                    ElevatedButton.styleFrom(backgroundColor: color),
+                    icon: const Icon(Icons.shield_outlined, color: Colors.white, size: 18),
+                    label: const Text('SAFETY GUIDE', style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
+                    onPressed: () => ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Stay away from the animal. Call forest dept.'))),
+                    style: ElevatedButton.styleFrom(backgroundColor: color, elevation: 0, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10))),
                   ),
                 ),
               ],
@@ -265,33 +293,19 @@ class _AlertsScreenState extends State<AlertsScreen> {
     );
   }
 
-  // ── Card for admin — shows verify/approve/resolve actions ──────────────────
   Widget _buildAdminAlertCard(dynamic alert) {
     final severity = alert['severity'] ?? 'low';
     final status = alert['status'] ?? 'active';
     final color = _severityColor(severity);
-    final alertId = alert['alert_id'] as int?;
-    final reportId = alert['report_id'] as int?;
-
-    Color statusColor;
-    switch (status) {
-      case 'active':
-        statusColor = Colors.green;
-        break;
-      case 'resolved':
-        statusColor = Colors.grey;
-        break;
-      default:
-        statusColor = Colors.orange;
-    }
+    final alertId = int.tryParse(alert['alert_id']?.toString() ?? '');
+    final reportId = int.tryParse(alert['report_id']?.toString() ?? '');
 
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
       decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(12),
-        border: Border(left: BorderSide(color: color, width: 4)),
-        boxShadow: const [BoxShadow(color: Colors.black12, blurRadius: 4)],
+        color: Colors.white, borderRadius: BorderRadius.circular(16),
+        border: Border(left: BorderSide(color: color, width: 5)),
+        boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.05), blurRadius: 10)],
       ),
       child: Padding(
         padding: const EdgeInsets.all(16),
@@ -301,103 +315,27 @@ class _AlertsScreenState extends State<AlertsScreen> {
             Row(
               children: [
                 Container(
-                  padding: const EdgeInsets.symmetric(
-                      horizontal: 8, vertical: 4),
-                  decoration: BoxDecoration(
-                    color: color.withValues(alpha: 0.1),
-                    borderRadius: BorderRadius.circular(6),
-                  ),
-                  child: Text(severity.toUpperCase(),
-                      style: TextStyle(
-                          color: color,
-                          fontWeight: FontWeight.bold,
-                          fontSize: 11)),
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                  decoration: BoxDecoration(color: color.withValues(alpha: 0.1), borderRadius: BorderRadius.circular(8)),
+                  child: Text(severity.toUpperCase(), style: TextStyle(color: color, fontWeight: FontWeight.bold, fontSize: 10)),
                 ),
                 const SizedBox(width: 8),
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                      horizontal: 8, vertical: 4),
-                  decoration: BoxDecoration(
-                    color: statusColor.withValues(alpha: 0.1),
-                    borderRadius: BorderRadius.circular(6),
-                  ),
-                  child: Text(status.toUpperCase(),
-                      style: TextStyle(
-                          color: statusColor,
-                          fontWeight: FontWeight.bold,
-                          fontSize: 11)),
-                ),
+                Text(status.toUpperCase(), style: const TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Colors.grey)),
                 const Spacer(),
-                if (alertId != null)
-                  Text('Alert #$alertId',
-                      style: const TextStyle(
-                          color: Colors.grey, fontSize: 11)),
+                if (alertId != null) Text('Alert #$alertId', style: const TextStyle(color: Colors.grey, fontSize: 10)),
               ],
             ),
-            const SizedBox(height: 8),
-            Text(alert['message'] ?? 'Wildlife alert',
-                style: const TextStyle(fontSize: 14)),
-            const SizedBox(height: 4),
-            if (reportId != null)
-              Text('Report ID: $reportId',
-                  style: const TextStyle(color: Colors.grey, fontSize: 12)),
             const SizedBox(height: 12),
-
+            Text(_getAlertMessage(alert), style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: Color(0xFF1B1B1B))),
+            const SizedBox(height: 14),
             if (status == 'active' && alertId != null)
-              Row(
-                children: [
-                  Expanded(
-                    child: ElevatedButton(
-                      onPressed: () => _resolveAlert(alertId),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: Colors.grey.shade200,
-                        foregroundColor: Colors.black87,
-                        elevation: 0,
-                        shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(8)),
-                      ),
-                      child: const Text('RESOLVE',
-                          style: TextStyle(
-                              fontSize: 12, fontWeight: FontWeight.bold)),
-                    ),
-                  ),
-                ],
-              ),
-
+              SizedBox(width: double.infinity, child: ElevatedButton(onPressed: () => _resolveAlert(alertId), style: ElevatedButton.styleFrom(backgroundColor: Colors.grey.shade100, foregroundColor: Colors.black87, elevation: 0, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10))), child: const Text('RESOLVE', style: TextStyle(fontWeight: FontWeight.bold)))),
             if (status == 'pending' && reportId != null)
-              Row(
-                children: [
-                  Expanded(
-                    child: ElevatedButton(
-                      onPressed: () => _approveReport(reportId),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: const Color(0xFF2D6A4F),
-                        foregroundColor: Colors.white,
-                        elevation: 0,
-                        shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(8)),
-                      ),
-                      child: const Text('APPROVE',
-                          style: TextStyle(fontWeight: FontWeight.bold)),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: ElevatedButton(
-                      onPressed: () => _rejectReport(reportId),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: Colors.red.shade50,
-                        foregroundColor: Colors.red,
-                        elevation: 0,
-                        shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(8)),
-                      ),
-                      child: const Text('REJECT',
-                          style: TextStyle(fontWeight: FontWeight.bold)),
-                    ),
-                  ),
-                ],
-              ),
+              Row(children: [
+                Expanded(child: ElevatedButton(onPressed: () => _approveReport(reportId), style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF2D6A4F), foregroundColor: Colors.white, elevation: 0, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10))), child: const Text('APPROVE', style: TextStyle(fontWeight: FontWeight.bold)))),
+                const SizedBox(width: 10),
+                Expanded(child: ElevatedButton(onPressed: () => _rejectReport(reportId), style: ElevatedButton.styleFrom(backgroundColor: Colors.red.shade50, foregroundColor: Colors.red, elevation: 0, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10))), child: const Text('REJECT', style: TextStyle(fontWeight: FontWeight.bold)))),
+              ]),
           ],
         ),
       ),
